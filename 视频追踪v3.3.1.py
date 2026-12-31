@@ -470,6 +470,7 @@ class PhoneCamera:
                     if frame is not None and frame.size:
                         with self.condition:
                             self.latest = frame
+                            self.received_id = getattr(self,'received_id',0)+1
                             last_frame = time.monotonic()
                             self.condition.notify_all()
                 if time.monotonic() - last_frame > 5:
@@ -508,6 +509,7 @@ class PhoneCamera:
                 lambda: self.latest is not None or self.error is not None or self.stopped.is_set(),
                 timeout=timeout)
             frame, self.latest = self.latest, None
+            if frame is not None:self.packet_id=self.received_id
             return frame is not None, frame
 
     def release(self):
@@ -686,6 +688,16 @@ class MvsCamera:
         self.grabbing=False
         try:
             self.connect(serial)
+            # Only use a clock rate reported by the device. Never assume nanoseconds.
+            self.tick_hz=None
+            for key in ('TimestampTickFrequency','GevTimestampTickFrequency'):
+                try:
+                    node=self.sdk.MVCC_INTVALUE_EX()
+                    if self.cam.MV_CC_GetIntValueEx(key,node)==0 and node.nCurValue>0:
+                        self.tick_hz=int(node.nCurValue)
+                        break
+                except (AttributeError,TypeError,ValueError):
+                    continue
         except BaseException:
             self.release()
             raise
@@ -818,7 +830,8 @@ class MvsCamera:
                 gap=info.nFrameNum-self.last_id-1
                 if gap>0:
                     self.missed+=gap
-            self.last_id=info.nFrameNum
+            self.last_id=int(info.nFrameNum)
+            self.device_ticks=(int(info.nDevTimeStampHigh)<<32)|int(info.nDevTimeStampLow)
             return True,image
         finally:
             self.cam.MV_CC_FreeImageBuffer(f)
@@ -879,7 +892,7 @@ def connection_error(exc):
 
 
 
-# v3.2.0：独立左侧工具栏、刚性位形约束和可恢复的导出。
+# v3.3.1：独立左侧工具栏、刚性位形约束和可恢复的导出。
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
@@ -890,25 +903,41 @@ from itertools import combinations
 
 
 def find_markers(frame, outline):
-    """只在手绘多边形内比较颜色边界，返回原图中心、半径及遮罩。"""
+    """只在圆形选区内比较颜色边界，返回原图中心、半径及遮罩。"""
     poly=np.asarray(outline,np.int32)
     if len(poly)<3 or abs(cv2.contourArea(poly))<150:
-        raise ValueError('圈选过小，请按住左键围住三个标记。')
+        raise ValueError('圆太小。请在圆盘中心按下左键，向外拖到标记之外再松开。')
     x0,y0,w,h=cv2.boundingRect(poly)
+    height,width=frame.shape[:2]
+    x1,y1=min(width,x0+w),min(height,y0+h)
+    x0,y0=max(0,x0),max(0,y0)
+    w,h=x1-x0,y1-y0
+    if min(w,h)<10:raise ValueError('圆内图像太小，请重新选择。')
     mask=np.zeros((h,w),np.uint8)
     cv2.fillPoly(mask,[poly-(np.array([x0,y0],np.int32))],255)
     patch=cv2.bitwise_and(frame[y0:y0+h,x0:x0+w],frame[y0:y0+h,x0:x0+w],mask=mask)
     lab=cv2.cvtColor(patch,cv2.COLOR_BGR2LAB)
-    inner=cv2.erode(mask,np.ones((5,5),np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)
+    # Mask-normalized blur avoids introducing an artificial dark ring at the crop edge.
+    weight=(mask>0).astype(np.float32)
+    norm=np.maximum(cv2.GaussianBlur(weight,(5,5),1),1e-6)
+    blurred=cv2.GaussianBlur(lab.astype(np.float32)*weight[:,:,None],(5,5),1)
+    blurred=np.clip(np.rint(blurred/norm[:,:,None]),0,255).astype(np.uint8)
+    inner=cv2.erode(mask,np.ones((3,3),np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)
+    if cv2.countNonZero(inner)<80:raise ValueError('有效区域过小，请扩大圆圈。')
     items=[]
     total=cv2.countNonZero(mask)
-    for plane in cv2.split(cv2.GaussianBlur(lab,(5,5),1)):
+    for plane in cv2.split(blurred):
         edges=cv2.Canny(plane,24,60,L2gradient=True)
         edges=cv2.bitwise_and(edges,inner)
         # 模糊边界可能不闭合；用圈内自适应阈值补充封闭轮廓。
         level,_=cv2.threshold(plane[inner>0],0,255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
         contours=[]
-        for binary in (edges,cv2.compare(plane,level,cv2.CMP_GT),cv2.compare(plane,level,cv2.CMP_LE)):
+        # Local contrast complements global Otsu on unevenly lit disks.
+        k=max(9,min(81,int(min(w,h)*.23)|1))
+        bg=cv2.blur(plane.astype(np.float32)*weight,(k,k))/np.maximum(cv2.blur(weight,(k,k)),1e-6)
+        delta=plane-bg
+        for binary in (edges,cv2.compare(plane,level,cv2.CMP_GT),cv2.compare(plane,level,cv2.CMP_LE),
+                       np.uint8(delta>12)*255,np.uint8(delta< -12)*255):
             contours.extend(cv2.findContours(binary & inner,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0])
         for shape in contours:
             area=cv2.contourArea(shape)
@@ -921,7 +950,7 @@ def find_markers(frame, outline):
             m=cv2.moments(shape)
             cx,cy=m['m10']/area,m['m01']/area
             r=math.sqrt(area/math.pi)
-            if cv2.pointPolygonTest(poly,(cx+x0,cy+y0),True)<r+1:continue
+            if cv2.pointPolygonTest(poly,(cx+x0,cy+y0),True)<max(2,.72*r):continue
             k=math.ceil(1.65*r)
             sy,sx=np.s_[max(0,int(cy)-k):min(h,int(cy)+k+1),max(0,int(cx)-k):min(w,int(cx)+k+1)]
             yy,xx=np.ogrid[sy,sx]
@@ -931,7 +960,7 @@ def find_markers(frame, outline):
             samples=lab[sy,sx]
             color=np.median(samples[d<.38],axis=0)
             contrast=np.linalg.norm(color-np.median(samples[ring],axis=0))
-            if contrast<20:continue
+            if contrast<15:continue
             score=circ+.6*min(contrast/90,1)
             items.append((score,np.array([cx+x0,cy+y0]),r,color))
     distinct=[]
@@ -988,6 +1017,23 @@ class RigidTracker:
             hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
             sample_points=self.pixel
         self.color_profiles=[self.sample_color(hsv,p) for p in sample_points]
+        # Derive low-saturation thresholds once, using only pixels inside the selection.
+        for point,r,profile in zip(sample_points,self.radii,self.color_profiles):
+            if profile['chromatic']:continue
+            x,y=point
+            size=math.ceil(2*r)
+            yl,xl=max(0,int(y)-size),max(0,int(x)-size)
+            region=hsv[yl:int(y)+size+1,xl:int(x)+size+1,2]
+            yy,xx=np.ogrid[:region.shape[0],:region.shape[1]]
+            dist=((xx+xl-x)**2+(yy+yl-y)**2)/(r*r)
+            ring=(dist>1.55)&(dist<3.3)
+            if roi is not None:ring &= mask[yl:yl+region.shape[0],xl:xl+region.shape[1]]>0
+            if ring.sum()<10:continue
+            fg=float(np.median(region[dist<.32]))
+            bg=float(np.median(region[ring]))
+            if abs(fg-bg)<12:continue
+            field='v_low' if fg>bg else 'v_high'
+            profile[field]=(fg+bg)/2
         self.ranges=[self.hsv_ranges(p) for p in self.color_profiles]
         detections=self.detect_regions(frame,[(p,max(20,float(r)*1.6)) for p,r in zip(self.pixel,self.radii)])
         self.roi=None  # 仅初始化限于圈内，运动后按跟踪点搜索。
@@ -1333,6 +1379,79 @@ class RigidTracker:
         return self.pixel,world,trusted.copy()
 
 
+EXTRA_COLUMNS=['segment_id','source_frame','source_kind','device_ticks','tick_hz',
+               'host_read_ns','time_basis','missing_frames','skipped_reads','event',
+               'velocity_time','timing_quality','segment_time','file_pts_s']
+
+class SampleClock:
+    """Split derivative windows at discontinuities. Global time is relative to first record."""
+    def __init__(self,fps):
+        self.fps=fps
+        self.prev=None
+        self.elapsed=self.origin=0.
+        self.segment=1
+        self.missing=0
+        self.resume=False
+        self.active_ticks=False
+        self.basis=''
+        self.event=''
+        self.offset_known=True
+
+    def push(self,s):
+        old=self.prev
+        self.prev=s
+        basis={'mvs':'frame_fps','file':'file_fps','phone':'phone_fps','reader':'nominal_fps'}.get(s.kind,'nominal_fps')
+        gap=skipped=0
+        event='start' if old is None else ''
+        if old is not None:
+            step=s.number-old.number
+            reads=s.sequence-old.sequence if s.sequence is not None and old.sequence is not None else step
+            skipped=max(0,reads-1)
+            gap=max(0,step-max(1,reads)) if s.kind in ('mvs','phone') else max(0,step-1)
+            if self.resume:event='resume'
+            elif step<=0:event='counter_reset'
+            elif gap:event='frame_gap'
+            elif skipped:event='skipped_reads'
+            if not self.resume:self.missing+=gap
+            if step<=0:self.offset_known=False
+            dt=max(1,step)/self.fps
+            if s.kind=='mvs' and s.ticks is not None and old.ticks is not None:
+                diff=s.ticks-old.ticks
+                if diff>0:
+                    self.active_ticks=True
+                    if s.hz and old.hz==s.hz:
+                        dt=diff/s.hz
+                        basis='device'
+                        if not event and not .5<=dt*self.fps<=1.5:event='clock_gap'
+                elif diff<0 or self.active_ticks:
+                    event=event or 'clock_reset'
+                    self.active_ticks=False
+            if s.kind=='file' and old.pts is not None and s.pts is not None:
+                if s.pts>old.pts:
+                    dt=s.pts-old.pts
+                    basis='file_pts'
+                    if dt*self.fps>1.5:event=event or 'pts_gap'
+                elif old.pts>0:
+                    event=event or 'pts_reset'
+                    self.offset_known=False
+            if (step<=0 or self.resume and s.kind=='reader') and basis!='device':
+                self.offset_known=False
+                if s.host_ns and old.host_ns and s.host_ns>old.host_ns:
+                    dt=(s.host_ns-old.host_ns)*1e-9
+            self.elapsed+=dt
+            if event:
+                self.segment+=1
+                self.origin=self.elapsed
+        elif s.hz and s.kind=='mvs':
+            basis='device'
+        self.event=event
+        self.resume=False
+        self.basis=basis
+        quality={'device':'hardware','file_pts':'presentation'}.get(basis,'estimated')
+        if not self.offset_known:quality+='_offset_uncertain'
+        return [self.segment,s.number,s.kind,s.ticks,s.hz,s.host_ns,basis,gap,skipped,event,
+                float('nan'),quality,self.elapsed-self.origin,s.pts]
+
 class CenteredMotion:
     """跨度N表示两端相隔N个采样间隔，结果归属中间帧。"""
     def __init__(self, span, fps):
@@ -1355,7 +1474,10 @@ class CenteredMotion:
         if len(self.samples)<self.span+1: return
         first,last=self.samples[0],self.samples[-1]
         middle=self.samples[self.span//2][0]
-        dt=self.span/self.fps
+        dt=last[0][0]-first[0][0] if len(row)>20 else self.span/self.fps
+        if not math.isfinite(dt) or dt<=0:return
+        if len(row)>20:
+            middle[30]=(first[0][0]+last[0][0])*.5
         middle[10]=(last[0][7]-first[0][7])/dt
         middle[11]=(last[0][8]-first[0][8])/dt
         middle[12]=(last[1]-first[1])/dt
@@ -1372,6 +1494,8 @@ class StableApp(App):
         self.diff_span = 10
         self.motion = None
         self.live_source = False
+        self.stamp=None
+        self.clock=None
         self.tracker = None
         self.tracking_lost = False
         self.trust = np.ones(3,bool)
@@ -1395,17 +1519,20 @@ class StableApp(App):
     def reset(self):
         super().reset()
         self.motion=None
+        self.clock=None
+        self.stamp=None
         self.init_corners()
 
     def motion_text(self):
-        prefix=f'采样 Δt={1/self.fps:.6f}s   跨度={self.diff_span}帧'
-        if self.live_source:
-            prefix+='  实时源按名义fps估计'
+        prefix=f'跨度 {self.diff_span} 帧'
+        if self.clock:
+            prefix+=f'  第 {self.clock.segment} 段  追踪缺帧 {self.clock.missing}'
+            prefix+='\n'+{'device':'设备时钟','frame_fps':'相机帧号 / FPS 估时','file_fps':'文件帧号 / FPS 估时','file_pts':'视频播放时间戳','phone_fps':'接收序号 / FPS 估时'}.get(self.clock.basis,'按名义 FPS 估时')
         row=self.motion.latest if self.motion else None
         if row is None:
             return prefix+'\nx=—  y=—\nvx=—  vy=—  ω=—\n等待中心差分所需后续帧'
         quality='窗口含预测点' if not row[19] else '窗口点均可靠'
-        return (prefix+f'\n中心帧时间 t={row[0]:.6f}s  {quality}'
+        return (prefix+f'\n速度 t={row[30]:.6f}s  {quality}'
                 +f'\nx={row[7]:.4f}  y={row[8]:.4f}'
                 +f'\nvx={row[10]:.4f}  vy={row[11]:.4f}  ω={row[12]:.4f} rad/s'
                 +'\n位置为标定单位；速度为标定单位/s')
@@ -1417,11 +1544,13 @@ class StableApp(App):
         if self.state == 'POINTS':
             if event==cv2.EVENT_LBUTTONDOWN:
                 self.new_selection()
-                self.outline=[(x,y)]
+                self.circle_center=(int(x),int(y))
+                self.circle_radius=0
                 self.drawing=True
             elif event==cv2.EVENT_MOUSEMOVE and self.drawing:
-                if math.dist(self.outline[-1],(x,y))>=2:self.outline.append((x,y))
+                self.resize_circle(x,y)
             elif event==cv2.EVENT_LBUTTONUP and self.drawing:
+                self.resize_circle(x,y)
                 self.finish_selection()
         elif self.state == 'CALIB':
             if event==cv2.EVENT_LBUTTONDOWN:
@@ -1437,17 +1566,26 @@ class StableApp(App):
             elif event==cv2.EVENT_LBUTTONUP:
                 self.drag=None
 
+    def resize_circle(self,x,y):
+        self.circle_radius=int(round(math.dist(self.circle_center,(x,y))))
+        self.message=f'半径 {self.circle_radius} 像素，三个标记完整入圈后松开左键。'
+
     def new_selection(self):
+        self.circle_center=None
+        self.circle_radius=0
         self.drag=None
         self.points=[]
         self.radii=[]
         self.proposal=None
         self.outline=[]
         self.drawing=False
-        self.message='按住鼠标左键，沿圆盘外围圈住三个标记，松开后识别。'
+        self.message='在圆盘中心按住左键，向外拖出圆形，完整包住三个标记后松开。'
 
     def finish_selection(self):
         self.drawing=False
+        if getattr(self,'circle_center',None) is not None:
+            r=self.circle_radius
+            self.outline=cv2.ellipse2Poly(self.circle_center,(r,r),0,0,360,2).tolist()
         try:
             pts,radii,roi=find_markers(self.clean_frame,self.outline)
             proposal=RigidTracker(self.clean_frame,pts,self.h,radii,roi)
@@ -1459,7 +1597,7 @@ class StableApp(App):
             self.proposal=proposal
             self.message='已识别 3 点，尚未追踪。请核对圆心和编号，正确后点击「确认三点并追踪」，或直接重圈。'
         except (ValueError,cv2.error,np.linalg.LinAlgError) as exc:
-            self.message='识别未通过：'+str(exc)+' 可直接重圈。'
+            self.message='识别未通过：'+str(exc)+' 请将圆边拖到标记外侧，避开反光和其他圆盘。'
 
     def confirm(self):
         if self.state == 'POINTS':
@@ -1468,8 +1606,10 @@ class StableApp(App):
             self.tracker=self.proposal
             self.proposal=None
             self.motion=motion
-            self.tracker.initial.update({'difference_span':self.diff_span,'sample_dt':1/self.fps,
-                                         'difference_dt':self.diff_span/self.fps,'time_basis':'nominal_fps',
+            self.clock=SampleClock(self.fps)
+            self.stamp=None
+            self.tracker.initial.update({'time_note':'time in seconds from first tracked sample; FPS video omits gaps. See segment_id and velocity_time.', 'difference_span':self.diff_span,'sample_dt':1/self.fps,
+                                         'nominal_difference_dt':self.diff_span/self.fps,'time_basis':'see CSV time_basis per row',
                                          'live_source':self.live_source})
             self.points = self.tracker.pixel.tolist()
             self.tracking_lost = False
@@ -1484,12 +1624,18 @@ class StableApp(App):
                 raise ValueError('追踪已丢失，请点击重新标记。')
             # 同一追踪段暂停/继续不清空已有记录。
             self.state='RUN'
+            if self.live_source and self.records:
+                self.clock.resume=True
+                self.motion=CenteredMotion(self.diff_span,self.fps)
             self.message='继续追踪'
 
     def idle_image(self):
         if self.state=='POINTS':
             out=self.clean_frame.copy()
-            if len(self.outline)>1:
+            if getattr(self,'circle_center',None) is not None:
+                cv2.circle(out,self.circle_center,self.circle_radius,(245,210,50),2,cv2.LINE_AA)
+                if self.drawing:cv2.drawMarker(out,self.circle_center,(245,210,50),cv2.MARKER_CROSS,10,1)
+            elif len(self.outline)>1:
                 cv2.polylines(out,[np.int32(self.outline)],not self.drawing,(245,210,50),2,cv2.LINE_AA)
             if self.proposal is not None:
                 pts=np.rint(self.points).astype(np.int32)
@@ -1510,7 +1656,20 @@ class StableApp(App):
     def track_frame(self, frame):
         try:
             self.saved=False
-            self.tracker.source_frame=getattr(self, "source_frame", None)
+            if self.clock is None:self.clock=SampleClock(self.fps)
+            stamp=self.stamp
+            self.stamp=None
+            if stamp is None:
+                stamp=Stamp(getattr(self,'source_frame',None) or self.frame_id+1,'reader' if self.live_source else 'file')
+            extra=self.clock.push(stamp)
+            if self.clock.event not in ('','start'):
+                self.motion=CenteredMotion(self.diff_span,self.fps)
+                # Do not extrapolate an old velocity or count pre-gap recovery samples.
+                if hasattr(self.tracker,'velocity'):self.tracker.velocity.fill(0)
+                if hasattr(self.tracker,'counts'):self.tracker.counts.fill(0)
+                if self.clock.event=='resume':
+                    self.tracker.previous_raw=frame
+            self.tracker.source_frame=stamp.number
             pixel, world, trust = self.tracker.update(frame, self.required)
         except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
             self.clean_frame = frame.copy()
@@ -1533,7 +1692,11 @@ class StableApp(App):
             cv2.circle(self.frame,q,self.radii[i],color,2)
             cv2.putText(self.frame, f'{i+1} '+('OK' if trust[i] else 'CHECK' if self.tracker.pending[i] else 'PRED'),(q[0]+12,q[1]),cv2.FONT_HERSHEY_SIMPLEX,.7,color,2)
         self.message=f'可靠点 {int(trust.sum())}/3；恢复计数 {self.tracker.counts.tolist()}'
-        row=[self.frame_id/self.fps,*world.reshape(-1),*center,theta,vx,vy,omega,*trust.astype(int),self.diff_span,float('nan'),0,0]
+        row=[self.clock.elapsed,*world.reshape(-1),*center,theta,vx,vy,omega,*trust.astype(int),self.diff_span,float('nan'),0,0]
+        row.extend(extra)
+        if self.clock.event and hasattr(self.tracker,'last_diag'):
+            self.tracker.last_diag.update(segment_id=self.clock.segment,event=self.clock.event,
+                                          missing_frames=extra[7],skipped_reads=extra[8])
         self.motion.add(row)
         if len(self.frames)<int(self.fps*MAX_SECONDS):
             if hasattr(self,'pipeline'):
@@ -1559,12 +1722,12 @@ def export_motion_lines(row):
     def value(v):
         return f'{float(v):.4f}' if math.isfinite(float(v)) else '--'
     valid=bool(row[18]) and all(math.isfinite(float(v)) for v in row[10:13])
-    lines=[f't = {float(row[0]):.6f} s',
+    lines=[f't = {float(row[0]):.6f} s'+(f'  segment {row[20]}' if len(row)>20 else ''),
            'x = '+value(row[7])+'    y = '+value(row[8]),
            'vx = '+(value(row[10]) if valid else '--'),
            'vy = '+(value(row[11]) if valid else '--'),
            'w (omega) = '+(value(row[12]) if valid else '--')+' rad/s',
-           f'Central difference: N = {int(row[16])}',
+           f'N = {int(row[16])}'+(f'  velocity t = {row[30]:.6f} s' if valid and len(row)>20 else ''),
            'Position: calib. unit; velocity: unit/s',
            ('Window contains predicted points' if not row[19] else 'Window points reliable') if valid else 'Velocity unavailable: incomplete window']
     return lines
@@ -1601,7 +1764,7 @@ def write_records(path, records):
     partial=path.with_suffix('.csv.part')
     with partial.open('x',newline='',encoding='utf-8-sig') as f:
         out=csv.writer(f)
-        out.writerow(['time','p1_x','p1_y','p2_x','p2_y','p3_x','p3_y','center_x','center_y','theta','vx','vy','omega','p1_reliable','p2_reliable','p3_reliable','difference_span','difference_dt','velocity_valid','velocity_window_reliable'])
+        out.writerow(['time','p1_x','p1_y','p2_x','p2_y','p3_x','p3_y','center_x','center_y','theta','vx','vy','omega','p1_reliable','p2_reliable','p3_reliable','difference_span','difference_dt','velocity_valid','velocity_window_reliable']+EXTRA_COLUMNS)
         out.writerows(records)
         f.flush()
         os.fsync(f.fileno())
@@ -1709,7 +1872,7 @@ def export_bundle(frames,records,fps,folder,initial,diagnostics,before,failure,p
         files.append(path)
     if initial is not None:
         progress('正在保存诊断…')
-        stem='诊断_v3.2.0_'+stamp
+        stem='诊断_v3.3.1_'+stamp
         try:
             info=folder/(stem+'.json')
             temp=info.with_suffix('.json.part')
@@ -1740,13 +1903,27 @@ from concurrent.futures import ThreadPoolExecutor
 
 # Keep OpenCV native pool configuration unchanged during shutdown.
 
+from typing import NamedTuple
+
+class Stamp(NamedTuple):
+    number: int
+    kind: str
+    ticks: object=None
+    hz: object=None
+    host_ns: object=None
+    sequence: object=None
+    pts: object=None
+
 class PrefetchCapture:
     """Single capture owner; bounded queue preserves file frame order."""
-    def __init__(self, cap):
+    def __init__(self, cap, file_source=False):
+        self.file_source=file_source
         self.cap=cap
         self.queue=queue.Queue(maxsize=3)
         self.commands=queue.Queue()
         self.preview=isinstance(cap,MvsCamera)
+        self.sequence=1  # first frame already consumed
+        self.last_stamp=None
         self.stop_event=threading.Event()
         self.error=None
         self.thread=threading.Thread(target=self._run,name='video-reader',daemon=False)
@@ -1761,6 +1938,21 @@ class PrefetchCapture:
                 item=self.cap.read()
                 if isinstance(self.cap,PhoneCamera) and not item[0] and not self.cap.error and not self.cap.stopped.is_set():
                     continue
+                stamp=None
+                if item[0]:
+                    self.sequence+=1
+                    ns=time.monotonic_ns()
+                    if isinstance(self.cap,MvsCamera):
+                        stamp=Stamp(self.cap.last_id,'mvs',self.cap.device_ticks,self.cap.tick_hz,ns,self.sequence)
+                    elif isinstance(self.cap,PhoneCamera):
+                        stamp=Stamp(self.cap.packet_id,'phone',None,None,ns,self.sequence)
+                    else:
+                        pts=None
+                        if self.file_source:
+                            ms=self.cap.get(cv2.CAP_PROP_POS_MSEC)
+                            if math.isfinite(ms) and ms>=0:pts=ms*.001
+                        stamp=Stamp(self.sequence,'reader',None,None,ns,self.sequence,pts)
+                item=(item,stamp)
                 if self.preview:
                     while not self.queue.empty():
                         try: self.queue.get_nowait()
@@ -1770,21 +1962,24 @@ class PrefetchCapture:
                         self.queue.put(item,timeout=.05)
                         break
                     except queue.Full: pass
-                if not item[0]: break
+                if not item[0][0]: break
         except Exception as exc:
             self.error=exc
         finally:
             # The reader alone releases the capture, after read has returned.
             self.cap.release()
+    def unpack(self,packet):
+        item,self.last_stamp=packet
+        return item
     def poll(self):
-        try: return self.queue.get_nowait()
+        try: return self.unpack(self.queue.get_nowait())
         except queue.Empty:
             if self.error: raise RuntimeError(str(self.error))
             if not self.thread.is_alive(): return False,None
             return None,None
     def read(self):
         while not self.stop_event.is_set():
-            try: return self.queue.get(timeout=.05)
+            try: return self.unpack(self.queue.get(timeout=.05))
             except queue.Empty:
                 if self.error: raise RuntimeError(str(self.error))
                 if not self.thread.is_alive(): return False,None
@@ -1820,7 +2015,7 @@ class TrackerWindow:
         self.app=StableApp(first,fps)
         self.app.live_source=live
         self.root=tk.Tk()
-        self.root.title('视频追踪 v3.2.0 · 刚性三点追踪')
+        self.root.title('视频追踪 v3.3.1 · 刚性三点追踪')
         self.root.geometry('1280x820')
         self.root.configure(bg='#111827')
         self.root.minsize(880,640)
@@ -1833,7 +2028,7 @@ class TrackerWindow:
         self.worker_stop=threading.Event()
         self.ui_ready=threading.Event()
         self.ui_ready.set()
-        self.cap=cap if isinstance(cap,PrefetchCapture) else PrefetchCapture(cap)
+        self.cap=cap if isinstance(cap,PrefetchCapture) else PrefetchCapture(cap,file_source=not live)
         self.closed=False
         self.saving=False
         self.results=queue.Queue()
@@ -1861,7 +2056,7 @@ class TrackerWindow:
         scroller.bind('<Configure>',lambda e:scroller.itemconfigure(slot,width=e.width))
         def label(text):
             tk.Label(side,text=text,bg='#1e293b',fg='#cbd5e1',anchor='w',font=('Microsoft YaHei UI',10)).pack(fill='x',pady=(8,3))
-        tk.Label(side,text='视频追踪  v3.2.0',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
+        tk.Label(side,text='视频追踪  v3.3.1',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
         self.buttons={}
         def button(name,command,accent=False):
             b=ttk.Button(side,text=name,command=lambda:self.action(command),style='Accent.TButton' if accent else 'TButton')
@@ -1895,7 +2090,7 @@ class TrackerWindow:
             button('手机照明 · 开',lambda:self.lights.request(True))
             button('手机照明 · 关',lambda:self.lights.request(False))
         button('关闭',self.close)
-        label('绿色：可靠  蓝色：待恢复\n橙色：仅预测\n圈选圆盘后检查黄色圆心\n确认前可直接重新圈选')
+        label('绿色：可靠  蓝色：待恢复\n橙色：仅预测\n从圆盘中心向外拖出圆圈\n确认前可直接重新圈选')
         self.info=tk.StringVar()
         tk.Label(side,textvariable=self.info,bg='#1e293b',fg='#94a3b8',justify='left',wraplength=215).pack(fill='x',pady=8)
         right=tk.Frame(self.root,bg='#111827')
@@ -1948,7 +2143,11 @@ class TrackerWindow:
                             if not self.live: self.file_frame+=1
                             if frame.shape!=app.clean_frame.shape:
                                 raise ValueError('视频尺寸变化，请重启脚本')
-                            app.source_frame=self.file_frame if not self.live else None
+                            stamp=self.cap.last_stamp
+                            if not self.live:
+                                stamp=stamp._replace(kind='file',number=self.file_frame)
+                            app.stamp=stamp
+                            app.source_frame=stamp.number
                             self.display=app.track_frame(frame)
                             if app.state=='RUN':
                                 self.rate_count+=1
@@ -2095,7 +2294,9 @@ class TrackerWindow:
     def end_drag(self,e):
         self.app.drag=None
         if self.app.state=='POINTS' and self.app.drawing:
-            self.app.finish_selection()
+            if getattr(e,'widget',None) is self.canvas:
+                self.mouse(e,cv2.EVENT_LBUTTONUP)
+            if self.app.drawing:self.app.finish_selection()
             self._paint_key=None
 
     def mouse(self,e,event):
@@ -2374,7 +2575,7 @@ class TrackerWindow:
 
 
 def main():
-    parser=argparse.ArgumentParser(description='视频追踪 v3.2.0')
+    parser=argparse.ArgumentParser(description='视频追踪 v3.3.1')
     parser.add_argument('--source',type=parse_source,default=None)
     parser.add_argument('--phone-fps',type=float)
     args=parser.parse_args()
@@ -2392,7 +2593,7 @@ def main():
         fps=cap.get(cv2.CAP_PROP_FPS)
         if not np.isfinite(fps) or fps<=1:
             fps=FPS_FALLBACK
-        cap=PrefetchCapture(cap)
+        cap=PrefetchCapture(cap,file_source=not is_live_source(source))
         window=TrackerWindow(cap,first,fps,is_live_source(source))
         try:
             window.root.mainloop()
