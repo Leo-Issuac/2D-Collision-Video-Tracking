@@ -1,4 +1,4 @@
-"""追踪启动器 v1.1.3。与视频追踪v3.3.1.py 放在同一目录。"""
+"""追踪启动器 v1.1.4。与视频追踪v3.4.0.py 放在同一目录。"""
 import sys, os, json, math, subprocess, importlib.util, tempfile
 from pathlib import Path
 HERE=Path(__file__).resolve().parent
@@ -64,7 +64,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from urllib.parse import urlsplit
 
-TRACK=HERE/'视频追踪v3.3.1.py'
+TRACK=HERE/'视频追踪v3.4.0.py'
 LEGACY=HERE/'追踪启动器配置'/'上次实验.json'
 DEFAULT=LEGACY.with_name('上次四角标定.json')
 KINDS=('海康 MVS USB','本地视频','普通摄像头','网络摄像头')
@@ -138,7 +138,7 @@ def window_type(t):
             self.diff_value.set(str(c['span']))
             h,w=self.app.clean_frame.shape[:2]
             self.app.corners=[list(row) for row in c['corners']]
-            self.root.title('视频追踪 v3.3.1  ·  '+path.stem+'  '+getattr(t,'calibration_info',''))
+            self.root.title('视频追踪 v3.4.0  ·  '+path.stem+'  '+getattr(t,'calibration_info',''))
             # 仅完成标定。圆盘的位置、半径与开始时机完全交给原追踪窗口。
             self.action(self.apply_corners)
 
@@ -383,7 +383,7 @@ def launch(path,auto):
 class Launcher:
     def __init__(self,root):
         self.root=root
-        root.title('追踪启动器 v1.1.3')
+        root.title('追踪启动器 v1.1.4')
         root.resizable(False,False)
         style=ttk.Style(root);style.theme_use('clam')
         style.configure('.',font=('Microsoft YaHei UI',10))
@@ -549,4 +549,3 @@ if __name__=='__main__':
         root=tk.Tk()
         Launcher(root)
         root.mainloop()
-

@@ -892,7 +892,7 @@ def connection_error(exc):
 
 
 
-# v3.3.1：独立左侧工具栏、刚性位形约束和可恢复的导出。
+# v3.4.0：独立左侧工具栏、刚性位形约束和可恢复的导出。
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
@@ -902,7 +902,7 @@ import json
 from itertools import combinations
 
 
-def find_markers(frame, outline):
+def find_markers(frame, outline, *, enhanced=False):
     """只在圆形选区内比较颜色边界，返回原图中心、半径及遮罩。"""
     poly=np.asarray(outline,np.int32)
     if len(poly)<3 or abs(cv2.contourArea(poly))<150:
@@ -917,12 +917,17 @@ def find_markers(frame, outline):
     cv2.fillPoly(mask,[poly-(np.array([x0,y0],np.int32))],255)
     patch=cv2.bitwise_and(frame[y0:y0+h,x0:x0+w],frame[y0:y0+h,x0:x0+w],mask=mask)
     lab=cv2.cvtColor(patch,cv2.COLOR_BGR2LAB)
-    # Mask-normalized blur avoids introducing an artificial dark ring at the crop edge.
-    weight=(mask>0).astype(np.float32)
-    norm=np.maximum(cv2.GaussianBlur(weight,(5,5),1),1e-6)
-    blurred=cv2.GaussianBlur(lab.astype(np.float32)*weight[:,:,None],(5,5),1)
-    blurred=np.clip(np.rint(blurred/norm[:,:,None]),0,255).astype(np.uint8)
-    inner=cv2.erode(mask,np.ones((3,3),np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)
+    # 正常识别沿用 v3.3.0 的边界处理。仅失败时再补偿圈边和光照。
+    if enhanced:
+        # Mask-normalized blur avoids introducing an artificial dark ring at the crop edge.
+        weight=(mask>0).astype(np.float32)
+        norm=np.maximum(cv2.GaussianBlur(weight,(5,5),1),1e-6)
+        blurred=cv2.GaussianBlur(lab.astype(np.float32)*weight[:,:,None],(5,5),1)
+        blurred=np.clip(np.rint(blurred/norm[:,:,None]),0,255).astype(np.uint8)
+        inner=cv2.erode(mask,np.ones((3,3),np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)
+    else:
+        blurred=cv2.GaussianBlur(lab,(5,5),1)
+        inner=cv2.erode(mask,np.ones((5,5),np.uint8),borderType=cv2.BORDER_CONSTANT,borderValue=0)
     if cv2.countNonZero(inner)<80:raise ValueError('有效区域过小，请扩大圆圈。')
     items=[]
     total=cv2.countNonZero(mask)
@@ -932,12 +937,13 @@ def find_markers(frame, outline):
         # 模糊边界可能不闭合；用圈内自适应阈值补充封闭轮廓。
         level,_=cv2.threshold(plane[inner>0],0,255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
         contours=[]
-        # Local contrast complements global Otsu on unevenly lit disks.
-        k=max(9,min(81,int(min(w,h)*.23)|1))
-        bg=cv2.blur(plane.astype(np.float32)*weight,(k,k))/np.maximum(cv2.blur(weight,(k,k)),1e-6)
-        delta=plane-bg
-        for binary in (edges,cv2.compare(plane,level,cv2.CMP_GT),cv2.compare(plane,level,cv2.CMP_LE),
-                       np.uint8(delta>12)*255,np.uint8(delta< -12)*255):
+        binaries=[edges,cv2.compare(plane,level,cv2.CMP_GT),cv2.compare(plane,level,cv2.CMP_LE)]
+        if enhanced:
+            k=max(9,min(81,int(min(w,h)*.23)|1))
+            bg=cv2.blur(plane.astype(np.float32)*weight,(k,k))/np.maximum(cv2.blur(weight,(k,k)),1e-6)
+            delta=plane-bg
+            binaries.extend((np.uint8(delta>12)*255,np.uint8(delta< -12)*255))
+        for binary in binaries:
             contours.extend(cv2.findContours(binary & inner,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0])
         for shape in contours:
             area=cv2.contourArea(shape)
@@ -950,7 +956,7 @@ def find_markers(frame, outline):
             m=cv2.moments(shape)
             cx,cy=m['m10']/area,m['m01']/area
             r=math.sqrt(area/math.pi)
-            if cv2.pointPolygonTest(poly,(cx+x0,cy+y0),True)<max(2,.72*r):continue
+            if cv2.pointPolygonTest(poly,(cx+x0,cy+y0),True)<(max(2,.72*r) if enhanced else r+1):continue
             k=math.ceil(1.65*r)
             sy,sx=np.s_[max(0,int(cy)-k):min(h,int(cy)+k+1),max(0,int(cx)-k):min(w,int(cx)+k+1)]
             yy,xx=np.ogrid[sy,sx]
@@ -960,7 +966,7 @@ def find_markers(frame, outline):
             samples=lab[sy,sx]
             color=np.median(samples[d<.38],axis=0)
             contrast=np.linalg.norm(color-np.median(samples[ring],axis=0))
-            if contrast<15:continue
+            if contrast<(15 if enhanced else 20):continue
             score=circ+.6*min(contrast/90,1)
             items.append((score,np.array([cx+x0,cy+y0]),r,color))
     distinct=[]
@@ -995,7 +1001,7 @@ def find_markers(frame, outline):
 
 class RigidTracker:
     """取样颜色标记检测负责图像证据，光流负责定位引导，刚性拟合负责位形。"""
-    def __init__(self, frame, points, h, radii, roi=None):
+    def __init__(self, frame, points, h, radii, roi=None, *, enhanced=False):
         self.h=np.asarray(h,np.float64)
         self.inv=np.linalg.inv(self.h)
         self.radii=np.asarray(radii,float)
@@ -1017,23 +1023,24 @@ class RigidTracker:
             hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
             sample_points=self.pixel
         self.color_profiles=[self.sample_color(hsv,p) for p in sample_points]
-        # Derive low-saturation thresholds once, using only pixels inside the selection.
-        for point,r,profile in zip(sample_points,self.radii,self.color_profiles):
-            if profile['chromatic']:continue
-            x,y=point
-            size=math.ceil(2*r)
-            yl,xl=max(0,int(y)-size),max(0,int(x)-size)
-            region=hsv[yl:int(y)+size+1,xl:int(x)+size+1,2]
-            yy,xx=np.ogrid[:region.shape[0],:region.shape[1]]
-            dist=((xx+xl-x)**2+(yy+yl-y)**2)/(r*r)
-            ring=(dist>1.55)&(dist<3.3)
-            if roi is not None:ring &= mask[yl:yl+region.shape[0],xl:xl+region.shape[1]]>0
-            if ring.sum()<10:continue
-            fg=float(np.median(region[dist<.32]))
-            bg=float(np.median(region[ring]))
-            if abs(fg-bg)<12:continue
-            field='v_low' if fg>bg else 'v_high'
-            profile[field]=(fg+bg)/2
+        if enhanced:
+            # Derive low-saturation thresholds once, using only pixels inside the selection.
+            for point,r,profile in zip(sample_points,self.radii,self.color_profiles):
+                if profile['chromatic']:continue
+                x,y=point
+                size=math.ceil(2*r)
+                yl,xl=max(0,int(y)-size),max(0,int(x)-size)
+                region=hsv[yl:int(y)+size+1,xl:int(x)+size+1,2]
+                yy,xx=np.ogrid[:region.shape[0],:region.shape[1]]
+                dist=((xx+xl-x)**2+(yy+yl-y)**2)/(r*r)
+                ring=(dist>1.55)&(dist<3.3)
+                if roi is not None:ring &= mask[yl:yl+region.shape[0],xl:xl+region.shape[1]]>0
+                if ring.sum()<10:continue
+                fg=float(np.median(region[dist<.32]))
+                bg=float(np.median(region[ring]))
+                if abs(fg-bg)<12:continue
+                field='v_low' if fg>bg else 'v_high'
+                profile[field]=(fg+bg)/2
         self.ranges=[self.hsv_ranges(p) for p in self.color_profiles]
         detections=self.detect_regions(frame,[(p,max(20,float(r)*1.6)) for p,r in zip(self.pixel,self.radii)])
         self.roi=None  # 仅初始化限于圈内，运动后按跟踪点搜索。
@@ -1586,18 +1593,29 @@ class StableApp(App):
         if getattr(self,'circle_center',None) is not None:
             r=self.circle_radius
             self.outline=cv2.ellipse2Poly(self.circle_center,(r,r),0,0,360,2).tolist()
-        try:
-            pts,radii,roi=find_markers(self.clean_frame,self.outline)
-            proposal=RigidTracker(self.clean_frame,pts,self.h,radii,roi)
-            if any(math.dist(q,p)>max(2,.55*r) for q,p,r in zip(proposal.pixel,pts,radii)):
-                raise ValueError('颜色中心与边界不符，请避开反光并重圈。')
+        self.proposal=None
+        self.points=[]
+        self.radii=[]
+        failures=[]
+        for enhanced in (False,True):
+            try:
+                pts,radii,roi=find_markers(self.clean_frame,self.outline,enhanced=enhanced)
+                proposal=RigidTracker(self.clean_frame,pts,self.h,radii,roi,enhanced=enhanced)
+                if any(math.dist(q,p)>max(2,.55*r) for q,p,r in zip(proposal.pixel,pts,radii)):
+                    raise ValueError('颜色中心与边界不符，请避开反光并重圈。')
+            except (ValueError,cv2.error,np.linalg.LinAlgError) as exc:
+                failures.append(str(exc))
+                continue
             self.points=proposal.pixel.tolist()
             self.radii=radii
-            proposal.initial['selection']=[list(p) for p in self.outline]
+            proposal.initial.update(selection=[list(p) for p in self.outline],
+                                    selection_mode='enhanced' if enhanced else 'standard',
+                                    selection_failures=failures)
             self.proposal=proposal
-            self.message='已识别 3 点，尚未追踪。请核对圆心和编号，正确后点击「确认三点并追踪」，或直接重圈。'
-        except (ValueError,cv2.error,np.linalg.LinAlgError) as exc:
-            self.message='识别未通过：'+str(exc)+' 请将圆边拖到标记外侧，避开反光和其他圆盘。'
+            mode='增强识别补救' if enhanced else '标准识别'
+            self.message=f'{mode}成功。请核对三个圆心及编号，点击「确认三点并追踪」或重新圈选。'
+            return
+        self.message='两次识别均未通过：'+failures[-1]
 
     def confirm(self):
         if self.state == 'POINTS':
@@ -1872,7 +1890,7 @@ def export_bundle(frames,records,fps,folder,initial,diagnostics,before,failure,p
         files.append(path)
     if initial is not None:
         progress('正在保存诊断…')
-        stem='诊断_v3.3.1_'+stamp
+        stem='诊断_v3.4.0_'+stamp
         try:
             info=folder/(stem+'.json')
             temp=info.with_suffix('.json.part')
@@ -2015,7 +2033,7 @@ class TrackerWindow:
         self.app=StableApp(first,fps)
         self.app.live_source=live
         self.root=tk.Tk()
-        self.root.title('视频追踪 v3.3.1 · 刚性三点追踪')
+        self.root.title('视频追踪 v3.4.0 · 刚性三点追踪')
         self.root.geometry('1280x820')
         self.root.configure(bg='#111827')
         self.root.minsize(880,640)
@@ -2056,7 +2074,7 @@ class TrackerWindow:
         scroller.bind('<Configure>',lambda e:scroller.itemconfigure(slot,width=e.width))
         def label(text):
             tk.Label(side,text=text,bg='#1e293b',fg='#cbd5e1',anchor='w',font=('Microsoft YaHei UI',10)).pack(fill='x',pady=(8,3))
-        tk.Label(side,text='视频追踪  v3.3.1',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
+        tk.Label(side,text='视频追踪  v3.4.0',bg='#1e293b',fg='white',font=('Microsoft YaHei UI',17,'bold')).pack(anchor='w',pady=(0,12))
         self.buttons={}
         def button(name,command,accent=False):
             b=ttk.Button(side,text=name,command=lambda:self.action(command),style='Accent.TButton' if accent else 'TButton')
@@ -2575,7 +2593,7 @@ class TrackerWindow:
 
 
 def main():
-    parser=argparse.ArgumentParser(description='视频追踪 v3.3.1')
+    parser=argparse.ArgumentParser(description='视频追踪 v3.4.0')
     parser.add_argument('--source',type=parse_source,default=None)
     parser.add_argument('--phone-fps',type=float)
     args=parser.parse_args()
