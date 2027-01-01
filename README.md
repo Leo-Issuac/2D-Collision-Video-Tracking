@@ -1,4 +1,4 @@
-# 二维碰撞视频追踪 v3.5.0
+# 二维碰撞视频追踪 v3.6.0
 
 ## 1. 项目目的
 
@@ -22,13 +22,15 @@
 
 ## 4. 安装
 
-Windows 需 64 位 Python 3.12，含 Tcl/Tk 和 pip。首次使用在解压目录双击 **启动视频追踪v3.5.0.cmd**，自动建虚拟环境并安装依赖。使用 MVS 相机还需厂商驱动和带 Python 开发示例的 MVS。也可以在该目录用 PowerShell 执行以下命令。
+Windows 需 64 位 Python 3.12，含 Tcl/Tk 和 pip。首次使用在解压目录双击 **启动视频追踪v3.6.0.cmd**，自动建虚拟环境并安装依赖。使用 MVS 相机还需厂商驱动和带 Python 开发示例的 MVS。也可以在该目录用 PowerShell 执行以下命令。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Launch
 ```
 
 以后双击同一个启动文件即可。直接使用追踪器可执行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1 -TrackerOnly`。
+
+安装后可运行 `.\.venv\Scripts\python.exe multidisc_tracker.py --version` 核对版本，无需连接相机。
 
 ## 5. 使用方法
 
