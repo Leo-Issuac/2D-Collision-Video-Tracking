@@ -13,3 +13,5 @@ dist/
 诊断_*.png
 追踪启动器配置/
 *.part
+
+logs/

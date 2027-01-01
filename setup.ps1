@@ -1,9 +1,14 @@
 param(
     [string]$PythonExe = '',
-    [switch]$Launch
+    [switch]$Launch,
+    [switch]$MultiDisc
 )
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
+if ((Test-Path '.venv/tcl8.6/init.tcl') -and (Test-Path '.venv/tk8.6/tk.tcl')) {
+    $env:TCL_LIBRARY = '.venv/tcl8.6'
+    $env:TK_LIBRARY = '.venv/tk8.6'
+}
 
 function Invoke-Checked {
     param([string]$Exe, [string[]]$Arguments)
@@ -29,11 +34,13 @@ try {
         Invoke-Checked $basePython @('-m', 'venv', '.venv')
     }
     Invoke-Checked $venvPython @('check_environment.py', '--python-only')
-    Invoke-Checked $venvPython @('-m', 'pip', 'install', '--only-binary=:all:', '-r', 'requirements.txt')
+    $requirements = 'requirements.txt'
+    Invoke-Checked $venvPython @('-m', 'pip', 'install', '--only-binary=:all:', '-r', $requirements)
     Invoke-Checked $venvPython @('-m', 'pip', 'check')
-    Invoke-Checked $venvPython @('check_environment.py')
-    Write-Host 'Setup complete. Start with: powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1' -ForegroundColor Green
-    if ($Launch) { & (Join-Path $PSScriptRoot 'run.ps1'); exit $LASTEXITCODE }
+    $checks = @('check_environment.py', '--multi-disc')
+    Invoke-Checked $venvPython $checks
+    Write-Host "Setup complete. Start with: powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1" -ForegroundColor Green
+    if ($Launch) { & (Join-Path $PSScriptRoot 'run.ps1') -MultiDisc:$MultiDisc; exit $LASTEXITCODE }
 } catch {
     Write-Host "Setup failed: $_" -ForegroundColor Red
     exit 1
