@@ -3,7 +3,7 @@
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from itertools import combinations
 
 import cv2
@@ -306,8 +306,12 @@ class FrameScan:
     discs: list = field(init=False)
     picks: list = field(default_factory=list)
     next_scan: float = field(default=0.0, init=False)
+    discover: InitVar[bool] = True
 
-    def __post_init__(self):
+    def __post_init__(self, discover):
+        if not discover:
+            self.discs = []
+            return
         try:
             self.discs = detect_candidates(self.frame)
         except (ValueError, cv2.error, np.linalg.LinAlgError):
