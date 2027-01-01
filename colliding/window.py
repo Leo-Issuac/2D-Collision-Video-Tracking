@@ -239,7 +239,7 @@ class TrackerWindow:
 
         tk.Label(
             side,
-            text="多盘追踪    3.5.0",
+            text=f"多盘追踪    {VERSION}",
             bg=side_bg,
             fg="white",
             font=("Microsoft YaHei UI", 16, "bold"),

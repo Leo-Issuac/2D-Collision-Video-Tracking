@@ -1,4 +1,4 @@
-"""v3.5.0 圆形选区、标准与增强检测与独立于 UI 的圆盘特征提取。"""
+"""圆形选区、标准与增强检测与独立于 UI 的圆盘特征提取。"""
 
 import math
 from itertools import combinations
