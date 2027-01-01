@@ -6,6 +6,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -16,6 +17,7 @@ from . import VERSION
 from .candidates import LiveDiscovery
 from .diagnostics import log, tk_error
 from .experiment import StableApp
+from .grid import LIVE_SAMPLES
 from .recording import PALETTE, VIDEO_MODES, export_bundle
 from .sources import LightControls, MvsCamera, PhoneCamera, PrefetchCapture
 from .timing import disc_label
@@ -134,6 +136,10 @@ class TrackerWindow:
         self.plot_window = None
         self._displayed_count = 0
         self.coord_panel = None
+        self.grid_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grid-fit")
+        self.grid_enabled = tk.BooleanVar(value=False)
+        self.grid_pitch = tk.StringVar(value="3")
+        self.grid_preserve = tk.BooleanVar(value=False)
         self._build()
         self.canvas.bind("<ButtonPress-1>", lambda e: self.mouse(e, cv2.EVENT_LBUTTONDOWN))
         self.canvas.bind("<B1-Motion>", lambda e: self.mouse(e, cv2.EVENT_MOUSEMOVE))
@@ -341,7 +347,20 @@ class TrackerWindow:
             anchor="w",
             wraplength=820,
         ).pack(fill="x", pady=(0, 9))
-        grid = tk.Frame(right, bg="#111827")
+        # 标定期间以独立的空桌步骤替换空读数表，不在原始画面上叠加标记。
+        readout = tk.Frame(right, bg="#111827")
+        readout.pack(fill="x")
+        self.grid_panel = tk.Frame(readout, bg="#15344a", padx=12, pady=8)
+        self.grid_heading = tk.StringVar()
+        tk.Label(
+            self.grid_panel, textvariable=self.grid_heading, font=("Microsoft YaHei UI", 12, "bold"),
+            fg="#89f0dc", bg="#15344a",
+        ).pack(anchor="w")
+        tk.Label(
+            self.grid_panel, fg="white", bg="#15344a", justify="left", wraplength=660,
+            text="请移走所有圆盘、手和量具，让孔阵完整可见。通过后再放盘；空桌画面不会写入实验记录。",
+        ).pack(anchor="w", pady=(3, 0))
+        grid = self.table_panel = tk.Frame(readout, bg="#111827")
         grid.pack(fill="x")
         columns = ("盘号", "状态", "X", "Y", "速度时刻 / s", "Vx", "Vy", "|v|", "ω / rad·s⁻¹")
         self.measure_columns = columns
@@ -721,9 +740,17 @@ class TrackerWindow:
             ttk.Button(panel, text="返回调整", command=self.cancel_coordinates).grid(
                 row=1, column=10, padx=4
             )
+            grid = ttk.Frame(panel)
+            grid.grid(row=2, column=0, columnspan=11, sticky="w", padx=4)
+            ttk.Checkbutton(grid, text="空桌孔阵校正", variable=self.grid_enabled).pack(side="left")
+            ttk.Label(grid, text="孔中心距 mm").pack(side="left", padx=(10, 0))
+            ttk.Entry(grid, width=6, textvariable=self.grid_pitch).pack(side="left", padx=5)
+            ttk.Checkbutton(grid, text="按孔距保长（不强制对齐四角）", variable=self.grid_preserve).pack(side="left")
             self.entries[0][0].focus_set()
         elif app.state == "CALIB":
             raise ValueError("请先选择四个角点")
+        elif app.state == "GRID":
+            app.begin_grid()
         elif app.state == "POINTS":
             self.apply_required()
             span = int(self.diff_value.get())
@@ -765,8 +792,19 @@ class TrackerWindow:
             app.message = "坐标无效：请填写全部 8 个数字，并检查四角顺序和面积。"
             self.status.set(app.message)
             return
+        try:
+            if self.grid_enabled.get():
+                app.calibrate(h, grid_pool=self.grid_pool, pitch_mm=float(self.grid_pitch.get()),
+                              preserve_pitch=self.grid_preserve.get())
+                if self.discovery is not None:
+                    self.discovery.suspend()
+            else:
+                app.calibrate(h)
+        except ValueError as exc:
+            app.message = "请填写有效的孔中心距（毫米）。" if "float" in str(exc) else str(exc)
+            self.status.set(app.message)
+            return
         self.cancel_coordinates()
-        app.calibrate(h)
 
     def apply_required(self):
         value = int(self.required.get())
@@ -790,7 +828,7 @@ class TrackerWindow:
         self.app.selection_stamp = self.cap.last_stamp
 
     def step(self, n):
-        if self.live or self.eof or self.app.state not in ("CALIB", "POINTS"):
+        if self.live or self.eof or self.app.grid_busy or self.app.state not in ("CALIB", "GRID", "POINTS"):
             return
         if (self.app.proposals or self.app.scan.selected) and not messagebox.askyesno(
             "切换起始帧", "切换帧后会重新扫描，需重新选择目标。继续吗？", parent=self.root
@@ -803,9 +841,16 @@ class TrackerWindow:
                 break
             self.app.selection_stamp = self.cap.last_stamp
             self.file_frame = self.cap.last_stamp.number
+            changed = self.app.grid_requested and frame.shape != self.app.clean_frame.shape
             self.app.frame = self.app.clean_frame = self.app.latest_frame = frame
+            if changed:
+                self.app.reset()
+                self.app.message = "视频尺寸已改变，原校正已清除。请重新标定四角和空桌。"
+                return
         if self.app.state == "CALIB":
             self.app.init_corners()
+        elif self.app.state == "GRID":
+            self.app.message = "确认当前帧为空桌后，点击左侧按钮开始校正。"
         else:
             self.app.new_selection()
 
@@ -920,6 +965,7 @@ class TrackerWindow:
             self.export_thread.join()
         if self.discovery is not None:
             self.discovery.close()
+        self.grid_pool.shutdown(wait=True, cancel_futures=True)
         self.cap.release(timeout=0.0 if self.closed else 3.0)
         self.app.close(keep_journal=not self.closed)
         self._shutdown = True
@@ -960,11 +1006,23 @@ class TrackerWindow:
             bool(count),
             self.coord_panel is not None,
             self.saving,
+            self.eof,
+            self.app.grid_busy,
         )
         if key == self._button_key:
             return
         self._button_key = key
         select = state == "POINTS"
+        calibrating = state == "GRID"
+        if calibrating:
+            self.table_panel.pack_forget()
+            self.grid_panel.pack(fill="x")
+            mode = "按孔距保长" if self.app.geometry["preserve_pitch"] else "对齐四角"
+            pitch = self.app.geometry["pitch_mm"]
+            self.grid_heading.set(f"② 空桌孔阵校正   ·   孔中心距 {pitch:g} mm   ·   {mode}")
+        else:
+            self.grid_panel.pack_forget()
+            self.table_panel.pack(fill="x")
         standby = state in ("CALIB", "POINTS")
         can_choose = self.coord_panel is None and not self.saving
         for name, button in self.buttons.items():
@@ -972,13 +1030,15 @@ class TrackerWindow:
             if name.startswith("相机参数"):
                 enabled &= state == "CALIB" and not camera_locked
             elif "前进" in name:
-                enabled &= not self.live and not self.eof and standby
+                enabled &= not self.live and not self.eof and (standby or (calibrating and ready))
             elif name == "继续记录":
                 enabled &= can_continue
             elif name == "暂停记录":
                 enabled &= state == "RUN"
             elif name == "确认 / 开始标定":
-                if select:
+                if calibrating:
+                    title = "已清空桌面，开始校正" if ready else "正在校正空桌…"
+                elif select:
                     title = f"正式开始记录 · {n} 盘" if n else "请先点选目标"
                 else:
                     title = {
@@ -988,20 +1048,23 @@ class TrackerWindow:
                         "END": "记录已结束",
                     }.get(state, "确认四角")
                 button.configure(text=title)
-                enabled &= state == "CALIB" or (select and ready)
+                enabled &= state == "CALIB" or ((select or calibrating) and ready)
             elif name in ("撤销", "重圈所选"):
                 enabled &= select and n > 0
             elif name == "重扫候选（保留已选）":
                 enabled &= select
             elif name in ("只存数据", "保存视频与数据"):
                 enabled &= count > 0
+            elif name.startswith("手机照明"):
+                enabled &= not (calibrating and self.app.grid_busy)
             button.configure(state="normal" if enabled else "disabled")
         self.diff_spin.configure(state="normal" if standby and not self.saving else "disabled")
-        self.spin.configure(state="normal" if not self.saving else "disabled")
+        self.spin.configure(state="normal" if not self.saving and not calibrating else "disabled")
         self.video_box.configure(state="disabled" if self.saving else "readonly")
 
     def _snapshot(self):
         app = self.app
+        app.poll_grid()
         try:
             self.apply_required()
         except (ValueError, tk.TclError):
@@ -1038,10 +1101,25 @@ class TrackerWindow:
         rows = app.readings()
         timing = app.records[-1][0].timing if count else None
         status = (self.rate_text if state == "RUN" else "") + app.message
+        if app.grid_note:
+            status += "   ·   " + app.grid_note
+        if count and any(row.grid_region == "extrapolated" for row in app.records[-1]):
+            status += "（含外推）"
         if timing and timing.stamp.kind in ("mvs", "phone"):
             status += f"   ·   记录期间缺帧 {app.timeline.missing}"
-        if state == "POINTS":
+        if state == "GRID":
+            tip = "步骤 2 / 3   ·   空桌校正"
+            caption = (
+                f"点击左侧按钮后采集 {LIVE_SAMPLES} 张新画面。未通过可直接重拍；要改四角或孔距请点「重新标记」。"
+                if self.live else "用「前进」选择空桌帧，点击左侧按钮测量此帧。校正通过后再前进至放盘帧。"
+            )
+        elif state == "CALIB" and app.grid_requested:
+            tip = "步骤 1 / 3   ·   四角标定"
+            caption = "拖动四角并确认坐标，完成空桌校正后再放盘。"
+        elif state == "POINTS":
             tip = f"候选 {len(app.scan.discs)} 盘  ·  已选 {n} 盘"
+            if app.grid is not None and not n:
+                tip = f"步骤 3 / 3   ·   选盘   ·   候选 {len(app.scan.discs)} 盘"
             if self.live and n:
                 tip = f"预跟随 {sum(not tr.lost for tr in app.proposals)} / {n} 盘  ·  未记录"
             if app.replace_index is not None:
@@ -1083,6 +1161,8 @@ class TrackerWindow:
         info = f"源帧 {number}   ·   已记录 {count} 帧\n名义帧率 {app.fps:.2f} fps   ·   单段上限 30 秒"
         can_continue = state == "STOP" and not app.tracking_lost and not self.eof and not app.full
         ready = any(not tr.lost for tr in app.proposals) and app.replace_index is None and not app.drawing
+        if state == "GRID":
+            ready = not app.grid_busy
         return (
             image,
             rows,

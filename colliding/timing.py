@@ -217,6 +217,10 @@ COLUMNS = (
     "break_reason",
     "host_time",
     "reason",
+    "geometry_mode",
+    "grid_region",
+    "grid_window_inside",
+    "p1_u_px", "p1_v_px", "p2_u_px", "p2_v_px", "p3_u_px", "p3_v_px",
 )
 
 
@@ -240,6 +244,9 @@ class Measurement:
     velocity_time: float = math.nan
     # 原图检测结果独立于绘制。只在预览和导出时创建带标记图，避免每个采集帧复制数 MB。
     drawing: tuple | None = None
+    geometry_mode: str = "four"
+    grid_region: str = ""
+    grid_window_inside: bool | None = None
 
     @classmethod
     def observed(cls, timing, object_id, span, world, trusted, status):
@@ -311,6 +318,10 @@ class Measurement:
             f.break_reason,
             s.host_seconds,
             self.reason,
+            self.geometry_mode,
+            self.grid_region,
+            "" if self.grid_window_inside is None else int(self.grid_window_inside),
+            *(self.drawing[0].ravel() if self.drawing is not None else (math.nan,) * 6),
         )
 
 
@@ -359,4 +370,7 @@ class CenteredMotion:
         mid.omega, mid.dt = (angle - a) / dt, dt
         mid.velocity_time = (first.timing.elapsed + row.timing.elapsed) * 0.5
         mid.reliable = all(all(r.trust) and r.timing.precise for r, _ in self.samples)
+        if mid.grid_region:
+            mid.grid_window_inside = all(r.grid_region == "inside" for r, _ in self.samples)
+            mid.reliable &= mid.grid_window_inside
         self.latest = mid

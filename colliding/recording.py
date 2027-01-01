@@ -40,6 +40,7 @@ class PositionJournal:
         "difference_dt",
         "velocity_valid",
         "velocity_window_reliable",
+        "grid_window_inside",
     }
 
     def __init__(self):

@@ -9,6 +9,7 @@ import numpy as np
 
 from .candidates import FrameScan
 from .diagnostics import log
+from .grid import LIVE_SAMPLES, MM_PER_UNIT, GridError, fit_empty, plane_corners
 from .markers import to_world
 from .recording import FrameStore, PositionJournal, draw_tracks
 from .timing import CenteredMotion, Measurement, Stamp, Timeline, disc_label
@@ -32,9 +33,12 @@ class StableApp:
         self.revision = 0
         self.video_mode = "clean"
         self.unit = "mm"
+        self.grid_requested = False
+        self._grid_future = None
         self.reset(scan=scan)
 
     def close(self, keep_journal=False):
+        self._cancel_grid()
         if self.frames is not None:
             self.frames.close()
             self.frames = None
@@ -55,6 +59,9 @@ class StableApp:
         self.motions = []
         self.state = "CALIB"
         self.h = None
+        self.grid = None
+        self.geometry = {"mode": "four"}
+        self.grid_note = ""
         self.first_live = False
         self.followed = False
         self.resuming = False
@@ -96,24 +103,123 @@ class StableApp:
         ):
             raise ValueError("四角不可交叉、重合或共线，请按左上、右上、右下、左下调整。")
 
-    def calibrate(self, h):
+    def calibrate(self, h, *, grid_pool=None, pitch_mm=3.0, preserve_pitch=False):
+        if self.state != "CALIB":
+            raise ValueError("要更换标定，请先重新标记。")
         self.validate_corners()
         if h is None or not np.isfinite(h).all() or abs(np.linalg.det(h)) < 1e-12:
             raise ValueError("无法标定，请检查四角顺序和坐标。")
-        selected = self.scan.calibrated(h)
+        if grid_pool is not None and (
+            self.unit not in MM_PER_UNIT or not math.isfinite(pitch_mm) or pitch_mm <= 0
+        ):
+            raise ValueError("孔阵校正需要实际长度单位（mm、cm、m）和正的孔中心距。")
+        self._cancel_grid()
         self.h = h
-        self.state = "POINTS"
+        self.grid = None
+        if self.grid_requested and grid_pool is None:
+            self.scan = None  # 重新标记时明确改回仅四角，恢复原始候选扫描。
+        self.grid_requested = grid_pool is not None
         self.new_selection()
-        self.proposals = selected
-        self._selection_changed()
+        if grid_pool is None:
+            self.state = "POINTS"
+            self.geometry = {"mode": "four"}
+            self.grid_note = "仅用四角"
+            self.proposals = self.scan.calibrated(h)
+            self._selection_changed()
+            return
+
+        # 选盘只能发生在测完空桌之后。即便复用四角，也不复用之前的场、候选或预选。
+        self._grid_pool = grid_pool
+        self.geometry = dict(mode="pending", pitch_mm=pitch_mm, preserve_pitch=preserve_pitch)
+        self.grid_note = ""
+        self.state = "GRID"
+        self.camera_locked = True
+        self.scan.picks.clear()
+        self.scan.discs.clear()
+        self.message = "请清空桌面，保持相机、焦距和照明不变。" if self.live_source else "请定位到无人、无盘的空桌帧。"
+
+    @property
+    def grid_busy(self):
+        return self._grid_frames is not None or self._grid_future is not None
+
+    def _cancel_grid(self):
+        self._grid_frames = None
+        if self._grid_future is not None:
+            self._grid_future.cancel()
+            # OpenCV 中的任务可能已开始。丢弃引用，防止旧结果写回下一次标定。
+            self._grid_future = None
+
+    def begin_grid(self):
+        if self.state != "GRID" or self.grid_busy:
+            return
+        self._grid_frames = []
+        if self.live_source:
+            self._grid_after_ns = time.perf_counter_ns()
+            # 只收按钮按下之后送来的新画面，不把用户清桌时的上一帧带入均值。
+            self.message = f"正在采集空桌 0 / {LIVE_SAMPLES}，请勿移动。"
+        else:
+            # 文件已暂停。不得消耗未来的实验帧，也不把同一帧重复平均。
+            self._collect_grid(self.clean_frame)
+
+    def _collect_grid(self, frame):
+        frames = self._grid_frames
+        frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame.copy())
+        if self.live_source and len(frames) < LIVE_SAMPLES:
+            self.message = f"正在采集空桌 {len(frames)} / {LIVE_SAMPLES}，请勿移动。"
+            return
+        self._grid_frames = None
+        self.message = "正在检查空桌、拟合并验证逐点修正…"
+        self._grid_future = self._grid_pool.submit(
+            fit_empty, frames, np.array(self.corners, float), self.h.copy(), self.unit,
+            self.geometry["pitch_mm"], self.geometry["preserve_pitch"],
+        )
+
+    def poll_grid(self):
+        """仅由主线程接收。校正不通过时留在此步，可直接重拍或重新标记四角。"""
+        job = self._grid_future
+        if self.state != "GRID" or job is None or not job.done():
+            return
+        self._grid_future = None
+        try:
+            self.grid = job.result()
+        except GridError as exc:
+            self.message = "未通过：" + str(exc)
+            log.info("empty table rejected: %s", exc)
+            return
+        except Exception:
+            log.exception("grid calibration failed")
+            self.message = "孔阵计算失败，请检查画面与标定参数后重拍。"
+            return
+        metric = self.geometry["preserve_pitch"]
+        self.geometry.update(self.grid.metadata(), mode="pitch" if metric else "grid")
+        self.grid_note = "孔阵 · " + ("按孔距保长" if metric else "对齐四角")
+        self.state = "POINTS"
+        self.scan.frame = self.clean_frame
+        self.new_selection()
+        step = "请放盘并点选" if self.live_source else "请前进到放盘帧再点选"
+        self.message = f"校正通过（{self.grid.stats['inliers']} 个有效窗口），{step}。"
+        log.info("geometry: %s %s", self.grid_note, self.grid.stats)
 
     def preview(self, frame, stamp, discovery=None):
-        """实时预选用新图跟随，绝不把预选阶段的时间或坐标带到正式记录中。"""
+        """标定、预选只用新画面，不把这些帧的时间或坐标带到正式记录中。"""
         self.latest_frame = frame
+        if self.state == "GRID":
+            self.clean_frame = self.frame = frame
+            self.selection_stamp = stamp
+            # 预览队列可能还留有按按钮前最后一帧。
+            arrived = getattr(stamp, "host_read_ns", None)
+            if self._grid_frames is not None and (arrived is None or arrived >= self._grid_after_ns):
+                self._collect_grid(frame)
+            return
+        if self.state == "CALIB" and self.grid_requested:
+            self.scan.frame = self.clean_frame = self.frame = frame
+            self.selection_stamp = stamp
+            return
         if self.state not in ("CALIB", "POINTS"):
             return
         selected = self.proposals if self.state == "POINTS" else None
         self.scan.advance(frame, selected, required=self.required, discovery=discovery)
+        self._table_candidates()
         self.clean_frame = self.frame = frame
         self.selection_stamp = stamp
         self.followed |= bool(selected)
@@ -132,8 +238,20 @@ class StableApp:
             self.followed = False
             self.message = "点击候选盘，可多选。漏检时从盘中心向外拖出圆圈。"
 
+    def _table_candidates(self):
+        # 空桌实拍中桌框外的螺丝也可能组成三点组。只筛新候选，不干预已选盘的跟随。
+        if self.grid is None or self.state != "POINTS":
+            return
+        polygon = np.asarray(self.corners, np.float32)
+        self.scan.discs = [
+            disc for disc in self.scan.discs
+            if all(cv2.pointPolygonTest(polygon, (float(x), float(y)), False) >= 0 for x, y in disc.pixel)
+            or any(not tr.lost and tr.overlaps(disc) for tr in self.proposals)
+        ]
+
     def rescan(self):
-        self.scan = FrameScan(self.clean_frame)
+        self.scan = FrameScan(self.clean_frame, discover=not (self.state == "CALIB" and self.grid_requested))
+        self._table_candidates()
         self.revision += 1
 
     def new_selection(self):
@@ -206,7 +324,7 @@ class StableApp:
                     self.drag = i
                     self.camera_locked = True
                     self.message = "拖动调整四角后点击确认。实时画面会继续更新。"
-                elif (index := self.scan.hit((x, y))) is not None:
+                elif not self.grid_requested and (index := self.scan.hit((x, y))) is not None:
                     self.scan.toggle(index)
                     self.revision += 1
                     self.message = f"已预选 {len(self.scan.picks)} 盘。请核对四角后确认标定。"
@@ -326,6 +444,8 @@ class StableApp:
         return out
 
     def confirm(self):
+        if self.state == "GRID":
+            raise ValueError("请先完成空桌孔阵校正。")
         if self.state != "POINTS" or not self.proposals:
             raise ValueError("请先点选或圈选至少一个盘。")
         if self.drawing or self.replace_index is not None:
@@ -406,6 +526,15 @@ class StableApp:
         log.warning("live start rejected: %s", bad)
         return False
 
+    def _observed(self, timing, number, world, trusted, status):
+        # 仅修正输出读数。匹配、预测、身份复核继续用原始像素和原单应矩阵。
+        region = ""
+        if self.grid is not None:
+            world, region = self.grid.project(world)
+        row = Measurement.observed(timing, number, self.diff_span, world, trusted, status)
+        row.grid_region = region
+        return row
+
     def track_frame(self, frame, stamp, *, initial=False):
         if self.state != "RUN" or not self.storage_check():
             return self.frame
@@ -445,18 +574,17 @@ class StableApp:
         for i, (tr, motion) in enumerate(zip(self.trackers, self.motions, strict=True)):
             if initial:
                 tr.last_diag = {"initial": True}
-                row = Measurement.observed(
-                    timing, i + 1, self.diff_span, tr.reference, tr.trusted, "tracked"
-                )
+                row = self._observed(timing, i + 1, tr.reference, tr.trusted, "tracked")
             elif chosen[i] is not None:
                 model = chosen[i]
                 state = tr.commit(frame, model, self.required, resync)
-                row = Measurement.observed(timing, i + 1, self.diff_span, model.world, tr.trusted, state)
+                row = self._observed(timing, i + 1, model.world, tr.trusted, state)
             else:
                 reason = "ambiguous" if options[i] else "lost"
                 tr.miss(reason)
                 missing.append(disc_label(i + 1))
                 row = Measurement(timing, i + 1, self.diff_span, reason, reason=reason)
+            row.geometry_mode = self.geometry["mode"]
             if row.valid:
                 # commit 总是替换 pixel 而不原地改写，快照不会被下一帧覆盖。
                 row.drawing = (
@@ -587,7 +715,9 @@ class StableApp:
             missing_frames=self.timeline.missing if self.timeline else 0,
             unit=self.unit,
             video_mode=self.video_mode,
-            plot_corners=to_world(self.corners, self.h).tolist() if self.h is not None else [],
+            plot_corners=plane_corners(self.corners, self.h, self.grid).tolist() if self.h is not None else [],
+            geometry=dict(self.geometry, corners_px=np.asarray(self.corners).tolist(),
+                          h4=self.h.tolist() if self.h is not None else None),
             live_source=self.live_source,
             recovery_frames=self.required,
             tracking_mode="single_local" if len(self.trackers) == 1 else "multi_local",
@@ -600,7 +730,10 @@ class StableApp:
         values = []
         for i, tr in enumerate(self.proposals):
             if not latest:
-                x, y = to_world(tr.pixel, tr.h).mean(0)
+                world = to_world(tr.pixel, tr.h)
+                if self.grid is not None:
+                    world, _ = self.grid.project(world)
+                x, y = world.mean(0)
                 radius = f"{tr.radius:.2f}" if tr.radius else "—"
                 marker = f"{math.sqrt(float(tr.areas.mean()) / math.pi):.1f}"
                 surface = "#" + "".join(f"{round(float(ch)):02X}" for ch in tr.color[::-1])

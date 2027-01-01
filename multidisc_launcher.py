@@ -121,6 +121,9 @@ def defaults():
         corners=[],
         world=[],
         unit="mm",
+        grid_enabled=False,
+        grid_pitch_mm=3.0,
+        grid_preserve_pitch=False,
         size=[],
         camera=True,
         limit=True,
@@ -161,6 +164,14 @@ def read(path):
 def validate(c, auto=False):
     if c.get("unit", "mm") not in UNITS:
         raise ValueError("坐标单位应为 mm、cm、m 或 px")
+    if not all(isinstance(c.get(k, False), bool) for k in ("grid_enabled", "grid_preserve_pitch")):
+        raise ValueError("请检查空桌孔阵校正设置")
+    if c.get("grid_enabled"):
+        if c.get("unit") == "px":
+            raise ValueError("孔阵校正请选择 mm、cm 或 m；仅用四角时可用 px。")
+        pitch = c.get("grid_pitch_mm", 3.0)
+        if type(pitch) not in (int, float) or not math.isfinite(pitch) or pitch <= 0:
+            raise ValueError("孔中心距请输入大于零的毫米数。")
     for k, (_, _, label) in GROUPS.items():
         if not c[k]:
             if auto:
@@ -215,6 +226,9 @@ def window_type(t):
             self.profile = path
             self.file_frame = start
             self.app.unit = c.get("unit", "mm")
+            self.grid_enabled.set(c.get("grid_enabled", False))
+            self.grid_pitch.set(str(c.get("grid_pitch_mm", 3.0)))
+            self.grid_preserve.set(c.get("grid_preserve_pitch", False))
             self.required.set(str(c["required"]))
             self.diff_value.set(str(c["span"]))
             self.app.corners = [list(row) for row in c["corners"]]
@@ -239,8 +253,9 @@ class Picker:
 
     def __init__(self, root, t, first, c, path):
         self.root, self.t, self.image, self.c, self.path = root, t, first, c, path
-        self.scan = t.FrameScan(first)
-        self.marked = self.scan.draw(first.copy())
+        self.empty_first = c.get("grid_enabled", False)
+        self.scan = t.FrameScan(first, discover=not self.empty_first)
+        self.marked = first if self.empty_first else self.scan.draw(first.copy())
         self.h, self.w = first.shape[:2]
         self.go = False
         self.drag = None
@@ -250,7 +265,8 @@ class Picker:
         )
         if not bad and c["corners"]:
             self.pts = [list(p) for p in c["corners"]]
-        root.title("四角标定与选盘  ·  " + path.stem + "  " + getattr(t, "calibration_info", ""))
+        title = "① 四角标定" if self.empty_first else "四角标定与选盘"
+        root.title(title + "  ·  " + path.stem + "  " + getattr(t, "calibration_info", ""))
         root.geometry(
             f"{min(1360, root.winfo_screenwidth() - 60)}x{min(850, root.winfo_screenheight() - 100)}"
         )
@@ -288,11 +304,14 @@ class Picker:
                     e.insert(0, str(c["world"][i][j]))
                 pair.append(e)
             self.world.append(pair)
-        self.candidate_text = tk.StringVar(value=f"候选 {len(self.scan.discs)} 盘  ·  预选 0 盘")
+        self.candidate_text = tk.StringVar(
+            value="下一步：空桌孔阵校正" if self.empty_first else f"候选 {len(self.scan.discs)} 盘  ·  预选 0 盘"
+        )
         ttk.Label(side, textvariable=self.candidate_text, foreground="#175993").pack(pady=(6, 2))
         ttk.Label(
             side,
-            text="点浅蓝 ? 盘预选，可多选。按 Shift 点重叠角点。也可在下一步点选或从盘中心向外拖圆。",
+            text=("先标定四角。请移走圆盘、手和量具，空桌校正通过后再放盘点选。"
+                  if self.empty_first else "点浅蓝 ? 盘预选，可多选。按 Shift 点重叠角点。也可在下一步点选或从盘中心向外拖圆。"),
             wraplength=228,
         ).pack(pady=5)
         row(
@@ -308,7 +327,8 @@ class Picker:
         ttk.Label(side, textvariable=self.note, foreground="#485e79", wraplength=238).pack(
             anchor="w", pady=6
         )
-        ttk.Button(side, text="保存四角，核对目标", command=lambda: self.finish(True)).pack(
+        next_step = "保存四角，校正空桌" if self.empty_first else "保存四角，核对目标"
+        ttk.Button(side, text=next_step, command=lambda: self.finish(True)).pack(
             fill="x", pady=4, ipady=5
         )
         ttk.Button(side, text="仅保存标定，返回启动器", command=lambda: self.finish(False)).pack(fill="x")
@@ -341,12 +361,17 @@ class Picker:
             if ok is False:
                 raise RuntimeError("标定时视频源已断开。")
             if ok:
-                self.scan.advance(frame, required=self.c["required"], discovery=discovery)
+                if frame.shape != self.image.shape:
+                    raise ValueError("视频尺寸变化，请重新标定。")
                 self.image = frame
-                self.marked = self.scan.draw(frame.copy())
-                self.candidate_text.set(
-                    f"候选 {len(self.scan.discs)} 盘  ·  预选 {len(self.scan.picks)} 盘"
-                )
+                if self.empty_first:
+                    self.scan.frame = self.marked = frame
+                else:
+                    self.scan.advance(frame, required=self.c["required"], discovery=discovery)
+                    self.marked = self.scan.draw(frame.copy())
+                    self.candidate_text.set(
+                        f"候选 {len(self.scan.discs)} 盘  ·  预选 {len(self.scan.picks)} 盘"
+                    )
                 if self.photo is not None:
                     self.zoom(1)
         except Exception as exc:
@@ -416,7 +441,7 @@ class Picker:
         ds = [math.hypot((x - p[0]) * self.sx, (y - p[1]) * self.sy) for x, y in self.pts]
         if ds and min(ds) < 7:
             self.drag = ds.index(min(ds))
-        elif not (e.state & 1) and (index := self.scan.hit(p)) is not None:
+        elif not self.empty_first and not (e.state & 1) and (index := self.scan.hit(p)) is not None:
             self.scan.toggle(index)
             self.candidate_text.set(f"候选 {len(self.scan.discs)} 盘  ·  预选 {len(self.scan.picks)} 盘")
             self.marked = self.scan.draw(self.image.copy())
@@ -471,12 +496,12 @@ class Picker:
 def pick(t, first, c, path, cap=None):
     root = tk.Tk()
     root.report_callback_exception = tk_error
-    discovery = t.LiveDiscovery() if cap is not None else None
+    discovery = t.LiveDiscovery() if cap is not None and not c.get("grid_enabled") else None
     picker = None
     try:
         picker = Picker(root, t, first, c, path)
-        if discovery is not None:
-            picker.note.set("实时预选，不记录。点选各盘后可继续标定。")
+        if cap is not None:
+            picker.note.set("实时预览，不记录。" if picker.empty_first else "实时预选，不记录。点选各盘后可继续标定。")
             picker.live_timer = root.after(10, picker.preview, cap, discovery)
         root.protocol("WM_DELETE_WINDOW", root.quit)
         root.mainloop()
@@ -591,6 +616,8 @@ def launch(path, auto):
             gc.collect()
             # 候选和最新预选位姿必须与同一张原图一起交给追踪窗口。
             first = scan.frame
+        elif c.get("grid_enabled"):
+            scan = t.FrameScan(first, discover=False)
         win = window_type(t)(cap, first, fps, live, scan=scan)
         win.prepare(c, path, start, True)
         win.root.mainloop()
@@ -632,7 +659,9 @@ class Launcher:
             )
 
         def btn(p, title, fn, col, r=0, style="TButton"):
-            ttk.Button(p, text=title, command=fn, style=style).grid(row=r, column=col, padx=3, pady=4)
+            button = ttk.Button(p, text=title, command=fn, style=style)
+            button.grid(row=r, column=col, padx=3, pady=4)
+            return button
 
         bar = ttk.Frame(box)
         bar.pack(fill="x")
@@ -671,7 +700,7 @@ class Launcher:
         nb.pack(fill="x", pady=10)
         geom = ttk.Frame(nb, padding=8)
         cam = ttk.Frame(nb, padding=10)
-        nb.add(geom, text="  四角标定  ")
+        nb.add(geom, text="  四角标定与空桌校正  ")
         nb.add(cam, text="  MVS 相机参数  ")
         self.summary = tk.StringVar()
         summary = ttk.Frame(geom)
@@ -681,11 +710,20 @@ class Launcher:
             summary, textvariable=self.vars["unit"], values=UNITS, state="readonly", width=5
         ).pack(side="right")
         ttk.Label(summary, text="坐标单位  ").pack(side="right")
-        ttk.Label(geom, text="① 打开画面，依次点选左上、右上、右下、左下。").pack(anchor="w")
-        ttk.Label(geom, text="② 实时源可边移动边点选多盘；正式开始记录才打开轨迹图。").pack(
-            anchor="w", pady=5
+        ttk.Label(geom, text="① 按左上、右上、右下、左下点选四角。相机或桌面移动后需重新标定。").pack(anchor="w")
+        grid = ttk.LabelFrame(geom, text="② 空桌孔阵校正", padding=6)
+        grid.pack(fill="x", pady=5)
+        ttk.Checkbutton(grid, text="启用", variable=self.vars["grid_enabled"]).grid(row=0, column=0, sticky="w")
+        ttk.Label(grid, text="孔中心距 (mm)").grid(row=0, column=1, padx=6)
+        self.pitch_field = ttk.Entry(grid, width=6, textvariable=self.vars["grid_pitch_mm"])
+        self.pitch_field.grid(row=0, column=2)
+        self.preserve_field = ttk.Checkbutton(
+            grid, text="按孔距保长（不强制对齐四角）", variable=self.vars["grid_preserve_pitch"]
         )
-        ttk.Label(geom, text="③ 下次可直接复用；若位置变化，重新打开画面拖动调整。").pack(anchor="w")
+        self.preserve_field.grid(row=0, column=3, padx=8)
+        ttk.Label(grid, text="启用后每次都要先测空桌，校正通过才能选盘。普通桌面不勾选，仅用四角。",
+                  foreground="#355779").grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Label(geom, text="③ 放盘并点选，可同时跟随多盘；正式开始记录才打开轨迹图。").pack(anchor="w")
         label(cam, "全局设置：标定图、自动启动和追踪共用相机参数。", 0, 0, 4)
         ttk.Checkbutton(cam, text="启用帧率限制", variable=self.vars["limit"]).grid(
             row=1, column=0, sticky="w"
@@ -706,12 +744,16 @@ class Launcher:
         )
 
         def sync(*args):
+            state = "normal" if self.vars["grid_enabled"].get() else "disabled"
+            self.pitch_field.configure(state=state)
+            self.preserve_field.configure(state=state)
+            self.reuse_button.configure(text="复用四角，校正空桌" if state == "normal" else "复用四角，自动扫描")
             self.gain_field.configure(
                 state="normal" if self.vars["auto"].get() == GAIN[0] else "disabled"
             )
             self.hz_field.configure(state="normal" if self.vars["limit"].get() else "disabled")
 
-        for key in ("auto", "limit"):
+        for key in ("auto", "limit", "grid_enabled"):
             self.vars[key].trace_add("write", sync)
         label(cam, "固定增益请选择“关闭”；“连续”会随光线自动调节。", 5, 0, 4)
         foot = ttk.Frame(box)
@@ -721,7 +763,7 @@ class Launcher:
             row=0, column=0, sticky="w"
         )
         btn(foot, "打开画面标定四角", lambda: self.run(False), 1)
-        btn(foot, "复用四角，自动扫描", lambda: self.run(True), 2, style="Run.TButton")
+        self.reuse_button = btn(foot, "复用四角，自动扫描", lambda: self.run(True), 2, style="Run.TButton")
         self.path = DEFAULT
         self.fill(defaults())
         if DEFAULT.exists():
@@ -759,7 +801,7 @@ class Launcher:
                 v.set(c[k])
         self.geometry = {k: c[k] for k in (*GROUPS, "size")}
         self.summary.set(
-            "已保存四角。每次启动会重新扫描，点击需要追踪的盘。"
+            "已保存四角。复用前请核对相机位置。"
             if all(c[k] for k in GROUPS)
             else "尚未完成标定，无需输入像素。"
         )
@@ -783,6 +825,8 @@ class Launcher:
                 raw = v.get()
                 if isinstance(raw, str):
                     raw = raw.strip()
+                if k == "grid_pitch_mm" and not raw and not self.vars["grid_enabled"].get():
+                    continue
                 c[k] = type(c[k])(raw)
             c["source"] = c["source"].strip('"')
             c.update(self.geometry)

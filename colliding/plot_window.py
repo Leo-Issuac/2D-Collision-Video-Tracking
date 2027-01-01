@@ -14,6 +14,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 
+from .grid import plane_corners
 from .plotting import DEFAULT_MODE, MODES, TrajectoryAnimation
 
 
@@ -129,7 +130,7 @@ class PlotWindow:
             self.last_request = None
             self.displayed = 0
             self.legend = SimpleNamespace(mode=0, limit=0, unit=app.unit, colors=None)
-            xy = cv2.perspectiveTransform(np.array([app.corners], np.float64), app.h)[0]
+            xy = plane_corners(app.corners, app.h, getattr(app, "grid", None))
             self.renderer = PlotRenderer(xy, len(app.proposals), app.unit)
             self.scale.bind("<Configure>", self._draw_scale)
         except Exception:
