@@ -213,7 +213,7 @@ def source(c):
 def load_tracker():
     if not TRACK.is_file():
         raise FileNotFoundError("请将启动器与 " + TRACK.name + " 放在一起")
-    spec = importlib.util.spec_from_file_location("tracking350_multi", TRACK)
+    spec = importlib.util.spec_from_file_location(TRACK.stem, TRACK)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

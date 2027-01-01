@@ -1,4 +1,4 @@
-"""视频追踪 v3.5.0 多盘版。选一个或多个三点圆盘，共享视频与采集时间轴。"""
+"""视频追踪多盘版。选一个或多个三点圆盘，共享视频与采集时间轴。"""
 
 import argparse
 import gc
@@ -8,6 +8,7 @@ import sys
 import cv2
 import numpy as np
 
+from colliding import VERSION
 from colliding.candidates import FrameScan, LiveDiscovery, detect_candidates
 from colliding.diagnostics import log, start_session
 from colliding.experiment import StableApp
@@ -53,7 +54,8 @@ __all__ = [
 
 
 def main():
-    parser = argparse.ArgumentParser(description="视频追踪 v3.5.0 · 多盘实验")
+    parser = argparse.ArgumentParser(description=f"视频追踪 v{VERSION} · 多盘实验")
+    parser.add_argument("--version", action="version", version=f"视频追踪 v{VERSION}")
     parser.add_argument("--source", type=parse_source)
     parser.add_argument("--phone-fps", type=float)
     args = parser.parse_args()
